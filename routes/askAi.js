@@ -8,6 +8,7 @@ import path from "path";
 import { fileURLToPath } from "url";
 import { Router } from "express";
 import * as XLSX from "xlsx";
+import { findImportIdsByMainVendorImportId } from "../services/templatePptEngine.js";
 
 const router = Router();
 const upload = multer({
@@ -24,7 +25,7 @@ const ROUTE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const IMPORTS_DIR = path.join(ROUTE_DIR, "..", "imports");
 const importJobs = new Map();
 const googleGeocodeCache = new Map();
-const MIN_IMPORT_STAGE_MS = 5000;
+const MIN_IMPORT_STAGE_MS = 2000;
 const IMPORT_STAGE_DEFINITIONS = [
     { key: "ppt-read", title: "Reading PPT slides" },
     { key: "media-extract", title: "Extracting media details" },
@@ -33,6 +34,36 @@ const IMPORT_STAGE_DEFINITIONS = [
     { key: "matching", title: "Matching & validating" },
     { key: "preview", title: "Preparing preview" },
 ];
+
+function safeMetadataText(value) {
+    return value === null || value === undefined ? "" : String(value);
+}
+
+function normalizeOwnership(input = {}) {
+    const companyId = safeMetadataText(input.companyId ?? input.company_id).trim() || null;
+    const companyName = safeMetadataText(input.companyName ?? input.company_name).trim();
+    const userId = safeMetadataText(input.userId ?? input.user_id).trim() || null;
+    const userName = safeMetadataText(
+        input.userName ??
+        input.user_name ??
+        input.name
+    ).trim() || null;
+    const vendorId = safeMetadataText(input.vendorId ?? input.vendor_id).trim() || null;
+    const vendorName = safeMetadataText(input.vendorName ?? input.vendor_name).trim() || null;
+    return { companyId, companyName, userId, userName, vendorId, vendorName };
+}
+
+function readMainVendorImportId(input = {}) {
+    return safeMetadataText(
+        input.mainVendorImportId ??
+        input.MainVendorImportID ??
+        input.mainvendorimportid
+    ).trim() || null;
+}
+
+function isValidMainVendorImportId(value) {
+    return /^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/.test(safeMetadataText(value));
+}
 
 function createImportStages() {
     return IMPORT_STAGE_DEFINITIONS.map((stage) => ({
@@ -81,6 +112,7 @@ For every actual media inventory slide, extract:
 - rentalPerMonth
 - length
 - width
+- uom
 - quantity
 - status
 - matchStatus
@@ -93,7 +125,14 @@ For every actual media inventory slide, extract:
 Rules:
 1. Ignore non-media slides such as cover slides, company intro slides, city heading slides, media-type heading slides, terms and conditions, and thank-you slides.
 2. Media type/category headings may appear on separate slides, for example Billboard, Rooftop, Unipole, Gantry, Single Pole, and BQS. Apply the most recent heading to following media slides until a new heading appears.
-3. Dimension parsing: "20x10" means length=20, width=10, quantity=1. "30x10x2" means length=30, width=10, quantity=2. Do not treat x2 as image count.
+ 3. Dimension parsing is positional and must preserve the source order:
+    - "20x10" means length=20, width=10, quantity=1.
+    - "30x10x2" means length=30, width=10, quantity=2.
+    - "26\"X60\"X10" means length=26, width=60, quantity=10; the quote marks are unit punctuation and do not change the order.
+    - If the intended meaning is length=60, width=10, quantity=26, the source must say "60X10X26".
+    Never reorder values based on visual appearance, likely billboard orientation, or an assumption about which number is the quantity. Do not treat x2 as image count.
+    If one slide contains multiple parenthesized dimension groups such as "(8x4x2) (30x5x1) (75x57x2)", create one media record per group in the same order.
+    Capture one shared unit-of-measure field named uom for the length and width dimensions. Use "ft" for ft/foot/feet, "inch" for in/inch/inches or quote marks, and null when no unit is provided. Do not create separate lengthUnit and widthUnit fields.
 4. Facing terms may appear as Facing, Fc, Fcg, or Fac. Keep the facing/location meaning inside siteName or address as supported by the source.
 5. Lit values may include Frontlit, Backlit, Nonlit, FL, BL, NL, and LED, but only when the value is explicitly used as a lighting value. Eastlite is not a lit value in this application.
    Lighting is field-aware: when Excel is present, a non-empty Excel column named Type, Lit, Lighting, or Light is authoritative for lit.
@@ -107,7 +146,7 @@ Genre should be classified from clear evidence in the slide text, image context,
 8. When both sources exist, merge rows only when site name, code, address, city, dimensions, or other evidence identifies the same inventory item. Use PPT for slide/image/location details and Excel for pricing and other matching details.
 9. For Excel-only input, create media records from the Excel rows and set slideNumber to null only if the schema allows it; otherwise use 0. Set source to EXCEL.
 10. Set source to PPT for PPT-only records, EXCEL for Excel-only records, and PPT + EXCEL for merged records.
-11. Use rentalPerMonth as the only monthly cost field. Map Excel columns such as Rental/month, Rental Per Month, Monthly Rent, PM Costing, or DCPM to rentalPerMonth. Always return displayCost as null and never copy a display cost, display duration, PM Costing, or DCPM value into displayCost.
+11. Use rentalPerMonth as the only monthly cost field. It means the recurring charge for one display/site for one month. The Excel data may already contain canonical mapped fields from the schema-mapping stage; preserve those values. Map semantically equivalent vendor columns to rentalPerMonth, but exclude printing, mounting, maintenance, GST, campaign totals, and one-time charges. Always return displayCost as null and never copy a display cost, display duration, PM Costing, or DCPM value into displayCost.
 12. Set matchStatus to Matched when PPT and Excel identify the same record with no conflicting non-null values, Conflict when both sources provide different values for the same field, and Review when the record exists in only one source or the match is ambiguous. Set matchNotes to a short explanation or null.
    For every Conflict record, populate conflicts with one item per conflicting field. Each item must contain the field name, the PPT value, the Excel value, and a short reason. Do not put a conflict in this array when one source only contains descriptive location text and the other contains the actual typed field value.
 13. For images, only use image filenames supplied in candidateImages. Never invent an image filename. Count only actual media/site photographs. Ignore company logos, icons, decorative graphics, backgrounds, watermarks, arrows, and branding assets. imageCount must equal the number of accepted SITE_PHOTO images. For each candidate image classify it as SITE_PHOTO, COMPANY_LOGO, DECORATIVE, ICON, or OTHER. For SITE_PHOTO also classify DAY, NIGHT, or UNKNOWN.
@@ -144,6 +183,7 @@ Return exactly this JSON shape and no explanation:
       "displayCost": null,
       "length": null,
       "width": null,
+      "uom": null,
       "quantity": null,
       "status": null,
       "matchStatus": "Review",
@@ -224,6 +264,7 @@ const inventorySchema = {
                     },
                     length: nullableNumber,
                     width: nullableNumber,
+                    uom: nullableString,
                     quantity: nullableInteger,
                     status: nullableString,
                     matchStatus: {
@@ -326,6 +367,7 @@ const inventorySchema = {
                     "displayCost",
                     "length",
                     "width",
+                    "uom",
                     "quantity",
                     "status",
                     "matchStatus",
@@ -418,6 +460,20 @@ function mimeTypeForImage(fileName) {
     );
 }
 
+function resolveCompatiblePptImageTarget(target, zip) {
+    if (!/\.wdp$/i.test(target)) return target;
+
+    const directory = target.slice(0, target.lastIndexOf("/") + 1);
+    const stem = path.basename(target, path.extname(target));
+    const fallbackStem = stem.replace(/^hdphoto/i, "image");
+    const fallbackTargets = [
+        `${directory}${fallbackStem}.jpeg`,
+        `${directory}${fallbackStem}.jpg`,
+        `${directory}${fallbackStem}.png`,
+    ];
+    return fallbackTargets.find((candidate) => zip.files[candidate]) || null;
+}
+
 function isSupportedVisionImage(file) {
     const extension = String(file?.originalname || "")
         .split(".")
@@ -499,6 +555,7 @@ async function extractPptxContent(pptFile) {
     for (const slideFile of slideFiles) {
         const slideNumber = Number(slideFile.match(/slide(\d+)\.xml$/i)?.[1]);
         const slideXml = await zip.files[slideFile].async("string");
+        const visualElements = extractPptVisualElements(slideXml);
         const slide = {
             slideNumber,
             slideText: extractSlideText(slideXml),
@@ -522,9 +579,12 @@ async function extractPptxContent(pptFile) {
             }
         }
 
-        for (const embed of slideXml.matchAll(/r:embed="([^"]+)"/g)) {
-            const relationshipId = embed[1];
-            const target = relationships.get(relationshipId);
+        for (const visual of visualElements.filter((element) => element.elementName === "pic")) {
+            const relationshipId = visual.relationshipId;
+            const target = resolveCompatiblePptImageTarget(
+                relationships.get(relationshipId),
+                zip
+            );
             if (!target || !zip.files[target]) continue;
 
             if (!referencesByTarget.has(target)) {
@@ -534,21 +594,44 @@ async function extractPptxContent(pptFile) {
             slide.candidateImages.push({
                 imageName: target.split("/").pop(),
                 relationshipId,
+                position: visual.position,
+                elementIndex: visual.index,
+                markup: getImageMarkupElements(
+                    { ...visual.position, elementIndex: visual.index },
+                    visualElements
+                ),
             });
         }
     }
 
-    const imageFiles = await Promise.all(
-        [...referencesByTarget.entries()].map(async ([target, slideRefs]) => {
-            const imageName = target.split("/").pop();
-            return {
-                buffer: await zip.files[target].async("nodebuffer"),
-                originalname: imageName,
-                mimetype: mimeTypeForImage(imageName),
-                slideRefs,
-            };
-        })
-    );
+    const imageFiles = [];
+    for (const [target, slideRefs] of referencesByTarget.entries()) {
+        const imageName = target.split("/").pop();
+        const imageBuffer = await zip.files[target].async("nodebuffer");
+        const markupBySlide = [];
+        for (const slideRef of slideRefs) {
+            const slide = slides.find((item) => item.slideNumber === slideRef.slideNumber);
+            const candidate = slide?.candidateImages.find(
+                (item) => item.relationshipId === slideRef.relationshipId
+            );
+            if (candidate?.markup?.length) {
+                markupBySlide.push({
+                    slideNumber: slideRef.slideNumber,
+                    relationshipId: slideRef.relationshipId,
+                    elements: candidate.markup,
+                });
+            }
+        }
+
+        imageFiles.push({
+            buffer: imageBuffer,
+            originalname: imageName,
+            mimetype: mimeTypeForImage(imageName),
+            slideRefs,
+            drawingComposited: false,
+            markupBySlide,
+        });
+    }
 
     slides.sort((first, second) => first.slideNumber - second.slideNumber);
     return { slides, imageFiles };
@@ -601,6 +684,128 @@ async function uploadToOpenAi({ apiKey, file, purpose }) {
     return fileId;
 }
 
+const EXCEL_SCHEMA_FIELDS = [
+    "state",
+    "district",
+    "city",
+    "lit",
+    "mediaType",
+    "address",
+    "siteName",
+    "length",
+    "width",
+    "quantity",
+    "printing",
+    "mounting",
+    "rentalPerMonth",
+    "status",
+];
+const EXCEL_SCHEMA_ACCEPTANCE_CONFIDENCE = 0.65;
+
+const EXCEL_HEADER_CONCEPTS = [
+    { tokens: ["city", "town"], weight: 4 },
+    { tokens: ["location", "address", "site", "area", "rational"], weight: 4 },
+    { tokens: ["media", "type", "category", "format"], weight: 3 },
+    { tokens: ["size", "dimension", "length", "width", "height", "sqft", "area"], weight: 2 },
+    { tokens: ["rent", "rental", "lease", "occupancy"], weight: 3 },
+    { tokens: ["month", "monthly", "pm", "period"], weight: 3 },
+    { tokens: ["cost", "price", "rate", "amount", "charge"], weight: 1 },
+    { tokens: ["printing", "print"], weight: 2 },
+    { tokens: ["mounting", "installation", "install"], weight: 2 },
+    { tokens: ["status", "availability", "available"], weight: 1 },
+];
+
+function excelColumnKey(index) {
+    let value = Number(index) + 1;
+    let key = "";
+    while (value > 0) {
+        const remainder = (value - 1) % 26;
+        key = String.fromCharCode(65 + remainder) + key;
+        value = Math.floor((value - 1) / 26);
+    }
+    return key;
+}
+
+function excelCellText(value) {
+    return value === null || value === undefined ? "" : String(value).trim();
+}
+
+function scoreExcelHeaderRow(row) {
+    const values = (row || []).map(excelCellText).filter(Boolean);
+    if (values.length < 2) return { score: 0, hits: 0 };
+
+    const normalized = values.map(normalizeComparableText);
+    let score = 0;
+    let hits = 0;
+
+    for (const concept of EXCEL_HEADER_CONCEPTS) {
+        if (concept.tokens.some((token) => normalized.some((value) => value.includes(token)))) {
+            score += concept.weight;
+            hits += 1;
+        }
+    }
+
+    if (normalized.some((value) => /terms? of business|gst|minimum contract|thank you/.test(value))) {
+        score -= 8;
+    }
+
+    return { score, hits };
+}
+
+function detectExcelHeaderRow(matrix) {
+    const searchLimit = Math.min(Array.isArray(matrix) ? matrix.length : 0, 40);
+    let best = { index: -1, score: 0, hits: 0 };
+
+    for (let index = 0; index < searchLimit; index += 1) {
+        const result = scoreExcelHeaderRow(matrix[index]);
+        if (result.score > best.score) {
+            best = { index, ...result };
+        }
+    }
+
+    return best.hits >= 2 && best.score >= 5 ? best.index : -1;
+}
+
+function createRawExcelSheet(sheetName, matrix) {
+    const rows = Array.isArray(matrix) ? matrix : [];
+    const headerRowIndex = detectExcelHeaderRow(rows);
+    const dataStartIndex = headerRowIndex >= 0 ? headerRowIndex + 1 : 0;
+    const width = rows.reduce(
+        (maximum, row) => Math.max(maximum, Array.isArray(row) ? row.length : 0),
+        0
+    );
+    const headerRow = headerRowIndex >= 0 ? rows[headerRowIndex] || [] : [];
+    const columns = Array.from({ length: width }, (_, index) => {
+        const columnKey = excelColumnKey(index);
+        return {
+            columnKey,
+            header: excelCellText(headerRow[index]) || `Column ${columnKey}`,
+            samples: rows
+                .slice(dataStartIndex)
+                .map((row) => excelCellText(row?.[index]))
+                .filter(Boolean)
+                .slice(0, 8),
+        };
+    });
+
+    const rawRows = rows.slice(dataStartIndex).map((values, offset) => {
+        const row = { __rowNumber: dataStartIndex + offset + 1 };
+        for (let index = 0; index < width; index += 1) {
+            row[excelColumnKey(index)] = values?.[index] ?? null;
+        }
+        return row;
+    }).filter((row) => Object.entries(row).some(([key, value]) => (
+        key !== "__rowNumber" && excelCellText(value) !== ""
+    )));
+
+    return {
+        sheetName,
+        headerRowNumber: headerRowIndex >= 0 ? headerRowIndex + 1 : null,
+        columns,
+        rows: rawRows,
+    };
+}
+
 function extractExcelData(excelFile) {
     if (!excelFile) return [];
 
@@ -612,18 +817,447 @@ function extractExcelData(excelFile) {
 
     return workbook.SheetNames.map((sheetName) => {
         const sheet = workbook.Sheets[sheetName];
+        const matrix = XLSX.utils.sheet_to_json(sheet, {
+            header: 1,
+            defval: null,
+            raw: false,
+        });
+        return createRawExcelSheet(sheetName, matrix);
+    });
+}
+
+const EXCEL_SCHEMA_MAPPING_INSTRUCTIONS = String.raw`
+You are an Excel inventory schema-mapping engine.
+
+The workbook may use any vendor-specific column names. Map columns to the canonical
+inventory fields only when the header meaning and sample values support the mapping.
+Do not map a total campaign amount to rentalPerMonth. rentalPerMonth means the
+recurring charge for one display/site for one month. It may be called rent, rental,
+lease, occupancy, display charge, media charge, site charge, or another equivalent
+vendor term. Printing, mounting, installation, maintenance, GST, and campaign totals
+are separate fields and must never be mapped to rentalPerMonth.
+
+Use the supplied columnKey as sourceColumn. Do not invent a columnKey. If a field is
+not present or the meaning is ambiguous, return sourceColumn=null and status=UNMAPPED
+or AMBIGUOUS. Return one mapping object for each canonical field that has evidence.
+Do not copy values between fields.
+`;
+
+const excelSchemaMappingSchema = {
+    type: "object",
+    additionalProperties: false,
+    properties: {
+        sheets: {
+            type: "array",
+            items: {
+                type: "object",
+                additionalProperties: false,
+                properties: {
+                    sheetName: { type: "string" },
+                    headerRowNumber: nullableInteger,
+                    mappings: {
+                        type: "array",
+                        items: {
+                            type: "object",
+                            additionalProperties: false,
+                            properties: {
+                                canonicalField: {
+                                    type: "string",
+                                    enum: EXCEL_SCHEMA_FIELDS,
+                                },
+                                sourceColumn: nullableString,
+                                sourceHeader: nullableString,
+                                confidence: {
+                                    type: "number",
+                                    minimum: 0,
+                                    maximum: 1,
+                                },
+                                status: {
+                                    type: "string",
+                                    enum: ["MAPPED", "UNMAPPED", "AMBIGUOUS"],
+                                },
+                                reason: { type: "string" },
+                            },
+                            required: [
+                                "canonicalField",
+                                "sourceColumn",
+                                "sourceHeader",
+                                "confidence",
+                                "status",
+                                "reason",
+                            ],
+                        },
+                    },
+                },
+                required: ["sheetName", "headerRowNumber", "mappings"],
+            },
+        },
+    },
+    required: ["sheets"],
+};
+
+const EXCEL_FALLBACK_FIELD_PROFILES = {
+    state: { any: ["state", "province", "region"] },
+    district: { any: ["district", "dist"] },
+    city: { any: ["city", "town"] },
+    lit: { any: ["lit", "lighting", "light", "illumination"] },
+    mediaType: { any: ["media", "media type", "category", "format", "inventory type"] },
+    address: { any: ["address", "location", "site address"] },
+    siteName: { any: ["site", "location", "area", "rational", "landmark", "address"] },
+    length: { any: ["length", "width", "size", "dimension", "panel"] },
+    width: { any: ["height", "width", "breadth", "size", "dimension"] },
+    quantity: { any: ["quantity", "qty", "units", "unit", "number of"] },
+    printing: { any: ["printing", "print", "flex"] },
+    mounting: { any: ["mounting", "mount", "installation", "install"] },
+    rentalPerMonth: {
+        any: ["rent", "rental", "lease", "occupancy", "monthly", "month", "pm", "per month", "display", "media", "site", "space"],
+        exclude: ["printing", "mounting", "installation", "maintenance", "gst", "total"],
+    },
+    status: { any: ["status", "availability", "available", "inventory status"] },
+};
+
+function buildExcelSchemaInput(excelData) {
+    return (excelData || []).map((sheet) => ({
+        sheetName: sheet.sheetName,
+        headerRowNumber: sheet.headerRowNumber,
+        columns: (sheet.columns || []).map((column) => ({
+            columnKey: column.columnKey,
+            header: column.header,
+            samples: column.samples || [],
+        })),
+    }));
+}
+
+function scoreFallbackExcelColumn(header, field) {
+    const profile = EXCEL_FALLBACK_FIELD_PROFILES[field];
+    if (!profile) return 0;
+    const normalizedHeader = normalizeComparableText(header);
+    if (!normalizedHeader) return 0;
+    if ((profile.exclude || []).some((token) => normalizedHeader.includes(token))) return 0;
+
+    let score = 0;
+    for (const token of profile.any || []) {
+        if (normalizedHeader.includes(normalizeComparableText(token))) {
+            score += token.includes(" ") ? 3 : 2;
+        }
+    }
+
+    if (field === "rentalPerMonth") {
+        if (/month|monthly|pm|per month/.test(normalizedHeader)) score += 4;
+        if (/rent|rental|lease|occupancy/.test(normalizedHeader)) score += 4;
+        if (/display|media|site|space/.test(normalizedHeader)) score += 1;
+        if (/cost|price|rate|amount|charge/.test(normalizedHeader)) score += 1;
+    }
+
+    return score;
+}
+
+function createFallbackExcelSchemaMapping(excelData, reason = "AI schema mapping unavailable") {
+    const sheets = (excelData || []).map((sheet) => {
+        const usedColumns = new Set();
+        const mappings = [];
+
+        for (const field of EXCEL_SCHEMA_FIELDS) {
+            const candidates = (sheet.columns || [])
+                .map((column) => ({
+                    column,
+                    score: scoreFallbackExcelColumn(column.header, field),
+                }))
+                .filter((candidate) => candidate.score > 0)
+                .sort((first, second) => second.score - first.score);
+            const best = candidates.find((candidate) => !usedColumns.has(candidate.column.columnKey));
+            const secondBest = candidates.find(
+                (candidate) => candidate.column.columnKey !== best?.column.columnKey
+            );
+            const ambiguous = Boolean(
+                best && secondBest && secondBest.score >= best.score - 1
+            );
+            const accepted = Boolean(best && best.score >= (field === "rentalPerMonth" ? 5 : 2) && !ambiguous);
+
+            if (accepted) usedColumns.add(best.column.columnKey);
+            mappings.push({
+                canonicalField: field,
+                sourceColumn: accepted ? best.column.columnKey : null,
+                sourceHeader: accepted ? best.column.header : null,
+                confidence: accepted ? Math.min(0.84, 0.65 + best.score / 30) : 0,
+                status: accepted ? "MAPPED" : ambiguous ? "AMBIGUOUS" : "UNMAPPED",
+                reason: accepted ? `Fallback semantic mapping: ${reason}.` : reason,
+            });
+        }
+
         return {
-            sheetName,
-            rows: XLSX.utils.sheet_to_json(sheet, {
-                defval: null,
-                raw: false,
-            }),
+            sheetName: sheet.sheetName,
+            headerRowNumber: sheet.headerRowNumber,
+            mappings,
+        };
+    });
+
+    return {
+        sheets,
+        usedFallback: true,
+        warning: reason,
+    };
+}
+
+function normalizeExcelSchemaMapping(excelData, mapping) {
+    const inputSheets = Array.isArray(mapping?.sheets) ? mapping.sheets : [];
+    const sheets = (excelData || []).map((sheet) => {
+        const modelSheet = inputSheets.find(
+            (candidate) => normalizeComparableText(candidate?.sheetName) === normalizeComparableText(sheet.sheetName)
+        );
+        const columnsByKey = new Map((sheet.columns || []).map((column) => [column.columnKey, column]));
+        const columnsByHeader = new Map(
+            (sheet.columns || []).map((column) => [normalizeComparableText(column.header), column])
+        );
+        const mappings = (modelSheet?.mappings || [])
+            .filter((item) => EXCEL_SCHEMA_FIELDS.includes(item?.canonicalField))
+            .map((item) => {
+                const column = columnsByKey.get(item.sourceColumn) || columnsByHeader.get(
+                    normalizeComparableText(item.sourceHeader)
+                );
+                const confidence = Number(item.confidence);
+                return {
+                    canonicalField: item.canonicalField,
+                    sourceColumn: column?.columnKey || null,
+                    sourceHeader: column?.header || item.sourceHeader || null,
+                    confidence: Number.isFinite(confidence) ? Math.max(0, Math.min(1, confidence)) : 0,
+                    status: column?.columnKey ? item.status : "UNMAPPED",
+                    reason: String(item.reason || "No source column was identified.").trim(),
+                };
+            });
+
+        return {
+            sheetName: sheet.sheetName,
+            headerRowNumber: sheet.headerRowNumber,
+            mappings,
+        };
+    });
+
+    return { sheets, usedFallback: false, warning: null };
+}
+
+async function inferExcelSchemaMapping(excelData, apiKey, model, importId) {
+    const fallback = () => createFallbackExcelSchemaMapping(
+        excelData,
+        "AI schema mapping could not be completed"
+    );
+    if (!excelData?.length || !apiKey) return fallback();
+
+    const requestBody = {
+        model,
+        instructions: EXCEL_SCHEMA_MAPPING_INSTRUCTIONS,
+        input: [{
+            role: "user",
+            content: [{
+                type: "input_text",
+                text: JSON.stringify({ sheets: buildExcelSchemaInput(excelData) }),
+            }],
+        }],
+        max_output_tokens: 8000,
+        stream: false,
+        text: {
+            verbosity: "low",
+            format: {
+                type: "json_schema",
+                name: "excel_inventory_schema_mapping",
+                strict: true,
+                schema: excelSchemaMappingSchema,
+            },
+        },
+    };
+    if (/^gpt-(5\.6|6)-(luna|sol)/i.test(model)) {
+        requestBody.reasoning = { effort: "none" };
+    }
+
+    try {
+        const response = await axios.post(OPENAI_RESPONSES_URL, requestBody, {
+            headers: {
+                Authorization: `Bearer ${apiKey}`,
+                "Content-Type": "application/json",
+            },
+            timeout: 60000,
+            responseType: "json",
+        });
+        const answer = extractResponseText(response.data);
+        const parsed = JSON.parse(answer);
+        const normalized = normalizeExcelSchemaMapping(excelData, parsed);
+        normalized.usedFallback = false;
+        normalized.warning = null;
+        await writeImportJson(importId, "excel-schema-request.json", requestBody);
+        await writeImportJson(importId, "excel-schema-mapping.json", normalized);
+        return normalized;
+    } catch (error) {
+        console.warn(`[ASK-AI][${importId}] Excel schema mapping fallback: ${error.message}`);
+        const mapping = fallback();
+        await writeImportJson(importId, "excel-schema-mapping.json", mapping);
+        return mapping;
+    }
+}
+
+function applyExcelSchemaMapping(excelData, schemaMapping) {
+    const mappingBySheet = new Map(
+        (schemaMapping?.sheets || []).map((sheet) => [
+            normalizeComparableText(sheet.sheetName),
+            sheet,
+        ])
+    );
+
+    return (excelData || []).map((sheet) => {
+        const sheetMapping = mappingBySheet.get(normalizeComparableText(sheet.sheetName));
+        const mappings = sheetMapping?.mappings || [];
+        const mappedRows = (sheet.rows || []).map((rawRow) => {
+            const row = {
+                __rowNumber: rawRow.__rowNumber,
+                sourceRow: { ...rawRow },
+            };
+            for (const mapping of mappings) {
+                if (
+                    !mapping.sourceColumn ||
+                    mapping.status !== "MAPPED" ||
+                    Number(mapping.confidence) < EXCEL_SCHEMA_ACCEPTANCE_CONFIDENCE
+                ) {
+                    continue;
+                }
+                row[mapping.canonicalField] = rawRow[mapping.sourceColumn] ?? null;
+            }
+            return row;
+        });
+
+        return {
+            ...sheet,
+            rows: mappedRows,
+            schemaMapping: {
+                ...(sheetMapping || {
+                    sheetName: sheet.sheetName,
+                    headerRowNumber: sheet.headerRowNumber,
+                    mappings: [],
+                }),
+                usedFallback: Boolean(schemaMapping?.usedFallback),
+                warning: schemaMapping?.warning || null,
+            },
         };
     });
 }
 
 function countExcelRows(excelData) {
-    return excelData.reduce((total, sheet) => total + sheet.rows.length, 0);
+    const recognizedRows = getExcelInventoryRows(excelData).length;
+    if (recognizedRows > 0) return recognizedRows;
+    return (excelData || []).reduce((total, sheet) => total + (sheet.rows || []).length, 0);
+}
+
+function getDrawingShapeName(block) {
+    const name = block.match(/<p:cNvPr\b[^>]*\bname="([^"]+)"/i)?.[1];
+    return name ? decodeXmlText(name) : null;
+}
+
+function getDrawingShapeText(block) {
+    return [...block.matchAll(/<a:t\b[^>]*>([\s\S]*?)<\/a:t>/gi)]
+        .map((match) => decodeXmlText(match[1]))
+        .join("")
+        .replace(/\s+/g, " ")
+        .trim();
+}
+
+function getDrawingPosition(block) {
+    const transform = block.match(/<a:xfrm\b[\s\S]*?<a:off\b([^>]*)\/>[\s\S]*?<a:ext\b([^>]*)\/>/i);
+    if (!transform) return null;
+    const read = (attributes, name) => Number(xmlAttribute(attributes, name) || 0);
+    return {
+        x: read(transform[1], "x"),
+        y: read(transform[1], "y"),
+        cx: read(transform[2], "cx"),
+        cy: read(transform[2], "cy"),
+    };
+}
+
+function getDrawingKind(block, elementName) {
+    if (elementName === "cxnSp") return "connector";
+    return block.match(/<a:prstGeom\b[^>]*\bprst="([^"]+)"/i)?.[1]
+        || (/<a:custGeom\b/i.test(block) ? "custom" : "shape");
+}
+
+function extractPptVisualElements(slideXml) {
+    const elements = [];
+    const pattern = /<p:(pic|sp|cxnSp|graphicFrame)\b[\s\S]*?<\/p:\1>/gi;
+    for (const match of slideXml.matchAll(pattern)) {
+        const block = match[0];
+        const elementName = match[1];
+        elements.push({
+            index: elements.length,
+            elementName,
+            block,
+            shapeName: getDrawingShapeName(block),
+            text: getDrawingShapeText(block),
+            position: getDrawingPosition(block),
+            kind: elementName === "pic" ? "picture" : getDrawingKind(block, elementName),
+            relationshipId: elementName === "pic"
+                ? block.match(/r:embed="([^"]+)"/i)?.[1] || null
+                : null,
+        });
+    }
+    return elements;
+}
+
+function getDrawingPaint(block) {
+    const getColor = (section, fallback) => {
+        const rgb = section?.match(/<a:srgbClr\b[^>]*\bval="([0-9a-f]{6})"/i)?.[1];
+        const system = section?.match(/<a:sysClr\b[^>]*\blastClr="([0-9a-f]{6})"/i)?.[1];
+        const opacityValue = section?.match(/<a:alpha\b[^>]*\bval="(\d+)"/i)?.[1];
+        return {
+            color: rgb || system ? `#${rgb || system}` : fallback,
+            opacity: opacityValue ? Math.max(0, Math.min(1, Number(opacityValue) / 100000)) : 1,
+        };
+    };
+
+    const fillSection = block.match(/<a:solidFill\b[\s\S]*?<\/a:solidFill>/i)?.[0] || null;
+    const hasNoFill = /<a:noFill\s*\/>/i.test(block);
+    const lineSection = block.match(/<a:ln\b[\s\S]*?<\/a:ln>/i)?.[0] || null;
+    const lineWidthEmu = Number(lineSection?.match(/<a:ln\b[^>]*\bw="(\d+)"/i)?.[1] || 0);
+    const fill = hasNoFill
+        ? { color: "none", opacity: 0 }
+        : getColor(fillSection, "#ffffff");
+    const stroke = lineSection && !/<a:noFill\s*\/>/i.test(lineSection)
+        ? getColor(lineSection, "#000000")
+        : { color: "none", opacity: 0 };
+
+    return { fill, stroke, lineWidthEmu };
+}
+
+function getImageMarkupElements(imagePosition, visualElements) {
+    if (!imagePosition || !imagePosition.cx || !imagePosition.cy) return [];
+    return visualElements
+        .filter((element) => {
+            if (element.elementName !== "sp" && element.elementName !== "cxnSp") return false;
+            if (element.text || !element.position) return false;
+            if (element.index <= imagePosition.elementIndex) return false;
+            const right = Math.min(imagePosition.x + imagePosition.cx, element.position.x + element.position.cx);
+            const bottom = Math.min(imagePosition.y + imagePosition.cy, element.position.y + element.position.cy);
+            const left = Math.max(imagePosition.x, element.position.x);
+            const top = Math.max(imagePosition.y, element.position.y);
+            return right > left && bottom > top;
+        })
+        .map((element) => {
+            const position = element.position;
+            const relative = {
+                x: position.x - imagePosition.x,
+                y: position.y - imagePosition.y,
+                width: position.cx,
+                height: position.cy,
+            };
+            return {
+                shapeType: element.kind,
+                elementType: element.elementName,
+                shapeName: element.shapeName || null,
+                positionEmu: relative,
+                positionNormalized: {
+                    x: relative.x / imagePosition.cx,
+                    y: relative.y / imagePosition.cy,
+                    width: relative.width / imagePosition.cx,
+                    height: relative.height / imagePosition.cy,
+                },
+                style: getDrawingPaint(element.block),
+            };
+        });
 }
 
 function normalizeComparableText(value) {
@@ -822,6 +1456,20 @@ function getExcelValue(row, columnNames) {
         String(value).trim() !== ""
     ));
 
+    // Schema mapping adds canonical field names to each row. Prefer those
+    // values when a caller asks for one of their vendor-header aliases.
+    for (const [field, aliases] of Object.entries(EXCEL_FIELD_COLUMNS || {})) {
+        if (!columnNames.some((columnName) => aliases.some(
+            (alias) => normalizeComparableText(alias) === normalizeComparableText(columnName)
+        ))) {
+            continue;
+        }
+        const value = row?.[field];
+        if (value !== null && value !== undefined && String(value).trim() !== "") {
+            return String(value).trim();
+        }
+    }
+
     // Prefer the alias order supplied by the caller. Excel column order is
     // vendor-specific and must not decide which field wins.
     for (const columnName of columnNames) {
@@ -866,8 +1514,18 @@ function getExcelValueByHeaderMeaning(row, meanings) {
     return entry ? String(entry[1]).trim() : null;
 }
 
+function detectDimensionUom(value) {
+    const text = String(value ?? "");
+    if (/["\u201c\u201d\u2033]/.test(text) || /\b(?:in|inch|inches)\b/i.test(text)) {
+        return "inch";
+    }
+    if (/\b(?:ft|foot|feet)\b/i.test(text)) return "ft";
+    return null;
+}
+
 function parseDimensionPair(value) {
-    const match = String(value ?? "").match(
+    const text = String(value ?? "");
+    const match = text.match(
         /(\d+(?:\.\d+)?)\s*[xX×]\s*(\d+(?:\.\d+)?)(?:\s*[xX×]\s*(\d+))?/
     );
     if (!match) return null;
@@ -875,8 +1533,28 @@ function parseDimensionPair(value) {
     return {
         length: Number(match[1]),
         width: Number(match[2]),
+        uom: detectDimensionUom(text),
         quantity: match[3] ? Number(match[3]) : null,
     };
+}
+
+function getExcelDimensionUom(row, values = []) {
+    const explicitUom = getExcelValueByHeaderMeaning(row, [
+        "UOM",
+        "Unit of Measure",
+        "Dimension Unit",
+        "Measurement Unit",
+    ]);
+    const directUom = detectDimensionUom(explicitUom);
+    if (directUom) return directUom;
+
+    const dimensionHeaderPattern = /length|width|height|dimension|size|breadth|panel|\bw\b|\bh\b/i;
+    for (const [key, value] of getExcelHeaderEntries(row)) {
+        if (!dimensionHeaderPattern.test(String(key))) continue;
+        const detected = detectDimensionUom(`${key} ${value ?? ""}`);
+        if (detected) return detected;
+    }
+    return values.map(detectDimensionUom).find(Boolean) || null;
 }
 
 function getExcelDimensionValues(row) {
@@ -895,12 +1573,14 @@ function getExcelDimensionValues(row) {
     const lengthNumber = toComparableNumber(explicitLength);
     const widthNumber = toComparableNumber(explicitWidth);
     const heightNumber = toComparableNumber(explicitHeight);
+    const uom = getExcelDimensionUom(row, [explicitLength, explicitWidth, explicitHeight, combinedSize]);
 
     // Length + Width is already an explicit pair.
     if (lengthNumber !== null) {
         return {
             length: lengthNumber,
             width: widthNumber !== null ? widthNumber : heightNumber,
+            uom,
         };
     }
 
@@ -910,11 +1590,12 @@ function getExcelDimensionValues(row) {
         return {
             length: widthNumber,
             width: heightNumber,
+            uom,
         };
     }
 
     const parsedSize = parseDimensionPair(combinedSize);
-    return parsedSize || { length: null, width: null };
+    return parsedSize || { length: null, width: null, uom };
 }
 
 function toComparableNumber(value) {
@@ -1025,7 +1706,9 @@ function findMatchingExcelRow(media, excelData) {
                     score,
                     rowLocation,
                     sheetName: sheet.sheetName,
-                    rowNumber: rowIndex + 2,
+                    rowNumber: Number(row.__rowNumber) || (
+                        Number(sheet.headerRowNumber || 1) + rowIndex + 1
+                    ),
                 });
             }
         }
@@ -1046,6 +1729,7 @@ const EXCEL_FIELD_COLUMNS = {
     siteName: ["SiteName", "Area", "Location", "Rational"],
     length: ["W", "Width", "Length", "Size"],
     width: ["H", "Height", "Width", "__EMPTY"],
+    uom: ["UOM", "Unit of Measure", "Dimension Unit", "Measurement Unit"],
     quantity: ["Unit", "Quantity", "Qty"],
     printing: ["Printing"],
     mounting: ["Mounting", "Installation"],
@@ -1066,6 +1750,20 @@ const EXCEL_FIELD_COLUMNS = {
 };
 
 function getExcelFieldValue(row, field) {
+    if (
+        row &&
+        Object.prototype.hasOwnProperty.call(row, field) &&
+        row[field] !== null &&
+        row[field] !== undefined &&
+        String(row[field]).trim() !== ""
+    ) {
+        return String(row[field]).trim();
+    }
+
+    if (field === "uom") {
+        return getExcelDimensionValues(row).uom || null;
+    }
+
     if (field === "length" || field === "width") {
         const dimensions = getExcelDimensionValues(row);
         const value = dimensions[field];
@@ -1107,10 +1805,50 @@ function extractPptExplicitValues(slideText) {
     if (dimensionMatch) {
         values.length = Number(dimensionMatch[1]);
         values.width = Number(dimensionMatch[2]);
+        values.uom = detectDimensionUom(text);
         values.quantity = dimensionMatch[3] ? Number(dimensionMatch[3]) : 1;
     }
 
     return values;
+}
+
+function extractPptDimensionGroups(slideText) {
+    const pattern = /(\d+(?:\.\d+)?)\s*[xXÃ—]\s*(\d+(?:\.\d+)?)(?:\s*[xXÃ—]\s*(\d+))?/gi;
+    return [...String(slideText || "").matchAll(pattern)].map((match) => ({
+        length: Number(match[1]),
+        width: Number(match[2]),
+        uom: detectDimensionUom(match[0]),
+        quantity: match[3] ? Number(match[3]) : 1,
+    }));
+}
+
+function applyCanonicalPptDimensions(inventory, slides) {
+    const mediaBySlide = new Map();
+    for (const media of inventory?.media || []) {
+        if (String(media.source || "").toUpperCase() !== "PPT") continue;
+        const slideNumber = Number(media.slideNumber);
+        if (!Number.isInteger(slideNumber) || slideNumber <= 0) continue;
+        const slide = getPptSlideForMedia(media, slides);
+        const groups = extractPptDimensionGroups(slide?.slideText);
+        if (!groups.length) continue;
+        const entries = mediaBySlide.get(slideNumber) || { groups, media: [] };
+        entries.media.push(media);
+        mediaBySlide.set(slideNumber, entries);
+    }
+
+    for (const { groups, media } of mediaBySlide.values()) {
+        // A single explicit group is unambiguous for a single record.
+        // Multiple groups are assigned by position only when the model also
+        // returned the same number of records for that slide.
+        if (groups.length !== 1 && groups.length !== media.length) continue;
+        media.forEach((item, index) => {
+            const parsed = groups.length === 1 ? groups[0] : groups[index];
+            item.length = parsed.length;
+            item.width = parsed.width;
+            item.uom = parsed.uom;
+            item.quantity = parsed.quantity;
+        });
+    }
 }
 
 function normalizeLightingValue(value) {
@@ -1171,6 +1909,7 @@ function pickMediaSourceValues(media) {
             "displayCost",
             "length",
             "width",
+            "uom",
             "quantity",
             "status",
         ].map((field) => [field, media[field] ?? null])
@@ -1182,23 +1921,51 @@ function buildSourceData(media, match, slide) {
         gps: media.gpsReverseGeocode || null,
         ppt: slide
             ? {
-                  slideNumber: slide.slideNumber,
-                  slideText: slide.slideText || null,
-                  aiParsedValues: pickMediaSourceValues(media),
-              }
+                slideNumber: slide.slideNumber,
+                slideText: slide.slideText || null,
+                aiParsedValues: pickMediaSourceValues(media),
+            }
             : null,
         excel: match
             ? {
-                  sheetName: match.sheetName,
-                  rowNumber: match.rowNumber,
-                  row: match.row,
-              }
+                sheetName: match.sheetName,
+                rowNumber: match.rowNumber,
+                row: match.row,
+            }
             : null,
     };
 }
 
+function imageNameWithoutSlideSuffix(value) {
+    return path.basename(String(value || "")).replace(/_slide\d+(?=\.[^.]+$)/i, "");
+}
+
+function attachImageMarkupMetadata(inventory, slides) {
+    for (const media of inventory?.media || []) {
+        const slide = getPptSlideForMedia(media, slides);
+        const images = [
+            ...(Array.isArray(media.images) ? media.images : []),
+            ...(Array.isArray(media.ignoredImages) ? media.ignoredImages : []),
+        ];
+        for (const image of images) {
+            const imageName = imageNameWithoutSlideSuffix(image?.imageName);
+            const candidate = (slide?.candidateImages || []).find((item) =>
+                imageNameWithoutSlideSuffix(item.imageName) === imageName
+            );
+            image.markup = candidate?.markup || [];
+        }
+    }
+}
+
 function enrichSourceConflicts(inventory, excelData, slides) {
     if (!inventory || !Array.isArray(inventory.media)) return inventory;
+
+    attachImageMarkupMetadata(inventory, slides);
+
+    // PPT-only records must use the deterministic positional parser after the
+    // AI response. This prevents the model from swapping a dimension and a
+    // quantity in strings such as 26"X60"X10.
+    applyCanonicalPptDimensions(inventory, slides);
 
     for (const media of inventory.media) {
         const slide = getPptSlideForMedia(media, slides);
@@ -1215,7 +1982,7 @@ function enrichSourceConflicts(inventory, excelData, slides) {
 
         const explicitPptValues = extractPptExplicitValues(slide?.slideText);
         const detectedConflicts = [];
-        for (const field of ["lit", "length", "width", "quantity"]) {
+        for (const field of ["lit", "length", "width", "uom", "quantity"]) {
             const pptValue = explicitPptValues[field];
             const excelValue = getExcelFieldValue(match.row, field);
             if (valuesDiffer(pptValue, excelValue, field)) {
@@ -1233,7 +2000,7 @@ function enrichSourceConflicts(inventory, excelData, slides) {
         const deterministicConflictFields = new Set(
             detectedConflicts.map((conflict) => conflict.field)
         );
-        const sourceComparableFields = new Set(["lit", "length", "width", "quantity"]);
+        const sourceComparableFields = new Set(["lit", "length", "width", "uom", "quantity"]);
 
         for (const conflict of [...modelConflicts, ...detectedConflicts]) {
             const field = String(conflict?.field || "").trim();
@@ -1295,11 +2062,27 @@ function getExcelInventoryRows(excelData) {
             const city = getExcelValue(row, ["CITY/TOWN", "City", "Town"]);
             const location = getExcelValue(row, ["Location", "Address", "Area"]);
             const mediaType = getExcelValue(row, ["Media", "Media Type", "MediaType"]);
-            if (!city && !location && !mediaType) continue;
+            const dimensions = getExcelDimensionValues(row);
+            const hasCostEvidence = [
+                getExcelFieldValue(row, "rentalPerMonth"),
+                getExcelFieldValue(row, "printing"),
+                getExcelFieldValue(row, "mounting"),
+            ].some((value) => value !== null && value !== undefined && String(value).trim() !== "");
+            const hasInventoryIdentity = Boolean(location || mediaType);
+            const hasCityWithInventoryEvidence = Boolean(
+                city && (
+                    hasCostEvidence ||
+                    dimensions.length !== null ||
+                    dimensions.width !== null
+                )
+            );
+            if (!hasInventoryIdentity && !hasCityWithInventoryEvidence) continue;
 
             rows.push({
                 sheetName: sheet.sheetName,
-                rowNumber: rowIndex + 2,
+                rowNumber: Number(row.__rowNumber) || (
+                    Number(sheet.headerRowNumber || 1) + rowIndex + 1
+                ),
                 city,
                 location,
                 mediaType,
@@ -1312,6 +2095,36 @@ function getExcelInventoryRows(excelData) {
 
 function buildImportWarnings({ result, pptFile, excelFile, excelData }) {
     const warnings = [];
+    const schemaWarnings = (excelData || [])
+        .map((sheet) => {
+            const mapping = sheet.schemaMapping;
+            const importantFields = ["city", "address", "siteName", "mediaType", "rentalPerMonth"];
+            const uncertainImportantField = importantFields.some((field) => {
+                const item = mapping?.mappings?.find((candidate) => candidate.canonicalField === field);
+                return !item || item.status !== "MAPPED";
+            });
+            return mapping?.usedFallback || mapping?.warning || uncertainImportantField
+                ? mapping?.warning || `Excel schema mapping needs review for sheet ${sheet.sheetName}.`
+                : null;
+        })
+        .filter(Boolean);
+
+    if (schemaWarnings.length > 0) {
+        warnings.push({
+            code: "EXCEL_SCHEMA_MAPPING_REVIEW",
+            severity: "warning",
+            message: "Excel columns were mapped with fallback logic and should be reviewed.",
+            details: {
+                warnings: schemaWarnings,
+                mappings: (excelData || []).map((sheet) => ({
+                    sheetName: sheet.sheetName,
+                    headerRowNumber: sheet.headerRowNumber,
+                    mapping: sheet.schemaMapping || null,
+                })),
+            },
+        });
+    }
+
     if (!pptFile || !excelFile) return warnings;
 
     const media = Array.isArray(result?.media) ? result.media : [];
@@ -1630,6 +2443,7 @@ function buildReviewPayload(result, importId, routeBaseUrl = "/api/ask-ai") {
             displayCost: item.displayCost,
             length: item.length,
             width: item.width,
+            uom: item.uom ?? null,
             quantity: item.quantity,
             inventoryStatus: item.status,
             status: reviewStatus,
@@ -1665,6 +2479,7 @@ function buildReviewPayload(result, importId, routeBaseUrl = "/api/ask-ai") {
             DisplayCost: item.displayCost,
             Length: item.length,
             Width: item.width,
+            UOM: item.uom ?? null,
             slide: item.slideNumber,
             type: item.mediaType,
             location: item.siteName || item.address,
@@ -1674,6 +2489,10 @@ function buildReviewPayload(result, importId, routeBaseUrl = "/api/ask-ai") {
     });
 
     return {
+        importId,
+        vendorId: result?.audit?.vendorId || null,
+        vendorName: result?.audit?.vendorName || null,
+        metadata: result?.audit || null,
         metrics: {
             mediaFound: records.length,
             matched: records.filter((record) => record.status === "Matched").length,
@@ -1701,6 +2520,30 @@ function safeFileName(fileName, fallback) {
     const baseName = path.basename(String(fileName || fallback));
     const safeName = baseName.replace(/[^a-zA-Z0-9._-]/g, "_");
     return safeName || fallback;
+}
+
+function findStoredFileName(availableFiles, requestedName) {
+    const exactName = availableFiles.find((name) => name === requestedName);
+    if (exactName) return exactName;
+
+    const prefixedName = availableFiles.find((name) =>
+        name.endsWith(`_${requestedName}`)
+    );
+    if (prefixedName) return prefixedName;
+
+    // PPT images that have drawings composited over them are stored as
+    // <index>_<image-name>_slide<slide-number>.<ext>, while the AI result
+    // keeps the original PPT image name. Resolve that generated variant too.
+    const extension = path.extname(requestedName);
+    const stem = path.basename(requestedName, extension);
+    if (!stem || !extension) return null;
+
+    const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const slideVariantPattern = new RegExp(
+        `(?:^|_)${escapeRegex(stem)}_slide\\d+${escapeRegex(extension)}$`,
+        "i"
+    );
+    return availableFiles.find((name) => slideVariantPattern.test(name)) || null;
 }
 
 function isValidImportId(importId) {
@@ -1747,6 +2590,24 @@ function getImportStatus(job, includeResult = false) {
     const status = {
         success: job.status === "completed",
         importId: job.importId,
+        mainVendorImportId: job.mainVendorImportId || null,
+        MainVendorImportID: job.mainVendorImportId || null,
+        companyId: job.companyId || null,
+        companyName: job.companyName || null,
+        userId: job.userId || null,
+        userName: job.userName || null,
+        vendorId: job.vendorId || null,
+        vendorName: job.vendorName || null,
+        inputFiles: job.inputFiles || null,
+        metadata: {
+            companyId: job.companyId || null,
+            companyName: job.companyName || null,
+            userId: job.userId || null,
+            userName: job.userName || null,
+            vendorId: job.vendorId || null,
+            vendorName: job.vendorName || null,
+            mainVendorImportId: job.mainVendorImportId || null,
+        },
         status: job.status,
         progress: job.progress,
         step: job.step,
@@ -1815,7 +2676,7 @@ async function updateImportStage(importId, stageIndex, status, detail, metrics =
         return stage;
     });
     const nextStageIndex =
-        status === "completed"
+        ["completed", "skipped"].includes(status)
             ? Math.min(stageIndex + 1, stages.length - 1)
             : stageIndex;
 
@@ -1979,10 +2840,10 @@ async function saveUploadedSourceFiles(importId, pptFile, excelFile, imageFiles)
 function isSseWritable(res) {
     return Boolean(
         res &&
-            !res.destroyed &&
-            !res.writableEnded &&
-            !res.closed &&
-            res.writable !== false
+        !res.destroyed &&
+        !res.writableEnded &&
+        !res.closed &&
+        res.writable !== false
     );
 }
 
@@ -2087,10 +2948,18 @@ async function processImportJob({
             imageFiles.map(async (file) => ({
                 imageName: file.originalname,
                 slideRefs: file.slideRefs || [],
+                drawingComposited: Boolean(file.drawingComposited),
+                markupBySlide: file.markupBySlide || [],
                 exifGps: await readExifGps(file.buffer),
                 visionSupported: isSupportedVisionImage(file),
                 file,
             }))
+        );
+        const markupImageCount = imageRecords.filter(
+            (record) => (record.markupBySlide || []).some((item) => item.elements?.length)
+        ).length;
+        console.log(
+            `[ASK-AI][${importId}] identified ${imageRecords.length} image(s); recorded markup metadata on ${markupImageCount} image(s); no markup was composited.`
         );
         await waitForMinimumStageDuration(stage2StartedAt);
         await updateImportStage(
@@ -2100,18 +2969,38 @@ async function processImportJob({
             `${imageRecords.length} image(s) identified`,
             { imagesIdentified: imageRecords.length }
         );
-        await updateImportStage(importId, 3, "active", "Reading Excel data...");
-        const stage3StartedAt = Date.now();
-        const excelData = extractExcelData(excelFile);
-        const excelRows = countExcelRows(excelData);
-        await waitForMinimumStageDuration(stage3StartedAt);
-        await updateImportStage(
-            importId,
-            3,
-            "completed",
-            excelFile ? `${excelRows} row(s)` : "No Excel file provided",
-            { excelRows }
-        );
+        let excelData = null;
+        let excelRows = 0;
+        if (!excelFile) {
+            await updateImportStage(
+                importId,
+                3,
+                "skipped",
+                "No Excel file provided",
+                { excelRows: 0 }
+            );
+        } else {
+            await updateImportStage(importId, 3, "active", "Reading Excel data...");
+            const stage3StartedAt = Date.now();
+            excelData = extractExcelData(excelFile);
+            await updateImportStage(importId, 3, "active", "Mapping Excel columns with AI...");
+            const excelSchemaMapping = await inferExcelSchemaMapping(
+                excelData,
+                apiKey,
+                model,
+                importId
+            );
+            excelData = applyExcelSchemaMapping(excelData, excelSchemaMapping);
+            excelRows = countExcelRows(excelData);
+            await waitForMinimumStageDuration(stage3StartedAt);
+            await updateImportStage(
+                importId,
+                3,
+                "completed",
+                `${excelRows} row(s)`,
+                { excelRows }
+            );
+        }
         await updateImportStage(
             importId,
             4,
@@ -2134,6 +3023,8 @@ async function processImportJob({
             imageRecords.map((record) => ({
                 imageName: record.imageName,
                 slideRefs: record.slideRefs,
+                drawingComposited: record.drawingComposited,
+                markupBySlide: record.markupBySlide,
                 exifGps: record.exifGps,
                 visionSupported: record.visionSupported,
             }))
@@ -2186,9 +3077,8 @@ async function processImportJob({
             visionImageRecords.forEach((record, index) => {
                 content.push({
                     type: "input_text",
-                    text: `The next image is ${record.imageName}. It is referenced on slides ${
-                        record.slideRefs.map((ref) => ref.slideNumber).join(", ") || "unknown"
-                    }.`,
+                    text: `The next image is ${record.imageName}. It is referenced on slides ${record.slideRefs.map((ref) => ref.slideNumber).join(", ") || "unknown"
+                        }.`,
                 });
                 content.push({
                     type: "input_image",
@@ -2204,7 +3094,7 @@ async function processImportJob({
             model,
             instructions: INVENTORY_EXTRACTION_INSTRUCTIONS,
             input,
-            max_output_tokens: 8000,
+            max_output_tokens: 32000,
             stream: false,
             text: {
                 verbosity: "low",
@@ -2222,26 +3112,26 @@ async function processImportJob({
 
         console.log(
             "[ASK-AI] Structured payload sent to OpenAI:\n" +
-                JSON.stringify(
-                    {
-                        importId,
-                        model,
-                        question: question.trim(),
-                        slideData: extractedSlides,
-                        excelData,
-                        images: imageRecords.map((record) => ({
-                            imageName: record.imageName,
-                            slideRefs: record.slideRefs,
-                            exifGps: record.exifGps,
-                            visionSupported: record.visionSupported,
-                            openAiFileId: record.visionSupported
-                                ? uploadedImageIds[visionImageRecords.indexOf(record)] || null
-                                : null,
-                        })),
-                    },
-                    null,
-                    2
-                )
+            JSON.stringify(
+                {
+                    importId,
+                    model,
+                    question: question.trim(),
+                    slideData: extractedSlides,
+                    excelData,
+                    images: imageRecords.map((record) => ({
+                        imageName: record.imageName,
+                        slideRefs: record.slideRefs,
+                        exifGps: record.exifGps,
+                        visionSupported: record.visionSupported,
+                        openAiFileId: record.visionSupported
+                            ? uploadedImageIds[visionImageRecords.indexOf(record)] || null
+                            : null,
+                    })),
+                },
+                null,
+                2
+            )
         );
         await writeImportJson(importId, "openai-request.json", requestBody);
 
@@ -2299,6 +3189,37 @@ async function processImportJob({
             excelData,
         });
         result.warnings = warnings;
+        const importJob = importJobs.get(importId);
+        result.audit = {
+            importId,
+            mainVendorImportId: importJob?.mainVendorImportId || null,
+            MainVendorImportID: importJob?.mainVendorImportId || null,
+            companyId: importJob?.companyId || null,
+            companyName: importJob?.companyName || null,
+            userId: importJob?.userId || null,
+            userName: importJob?.userName || null,
+            vendorId: importJob?.vendorId || null,
+            vendorName: importJob?.vendorName || null,
+            inputFiles: importJob?.inputFiles || {
+                pptFileName: pptFile?.originalname || null,
+                excelFileName: excelFile?.originalname || null,
+                imageFileNames: imageFiles.map((file) => file.originalname),
+            },
+            excelSchemaMapping: (excelData || []).map((sheet) => ({
+                sheetName: sheet.sheetName,
+                headerRowNumber: sheet.headerRowNumber,
+                usedFallback: Boolean(sheet.schemaMapping?.usedFallback),
+                warning: sheet.schemaMapping?.warning || null,
+                mappings: (sheet.schemaMapping?.mappings || []).map((mapping) => ({
+                    canonicalField: mapping.canonicalField,
+                    sourceColumn: mapping.sourceColumn,
+                    sourceHeader: mapping.sourceHeader,
+                    confidence: mapping.confidence,
+                    status: mapping.status,
+                })),
+            })),
+            createdAt: importJob?.createdAt || null,
+        };
         const matched = result.media.filter(
             (media) => media.matchStatus === "Matched" || media.source === "PPT + EXCEL"
         ).length;
@@ -2393,8 +3314,8 @@ router.post(
             typeof inputValue === "string"
                 ? inputValue
                 : inputValue === undefined
-                  ? ""
-                  : JSON.stringify(inputValue);
+                    ? ""
+                    : JSON.stringify(inputValue);
 
         if (!apiKey) {
             return res.status(500).json({
@@ -2419,11 +3340,26 @@ router.post(
                 : "Extract the outdoor media inventory from the attached site images.";
         }
 
+        const mainVendorImportId = readMainVendorImportId(req.body);
+        if (mainVendorImportId && !isValidMainVendorImportId(mainVendorImportId)) {
+            return res.status(400).json({
+                success: false,
+                message: "MainVendorImportID contains unsupported characters.",
+            });
+        }
         const importId = createImportId();
         ensureImportDirectory(importId);
         const now = new Date().toISOString();
+        const ownership = normalizeOwnership(req.body);
         const job = {
             importId,
+            mainVendorImportId,
+            ...ownership,
+            inputFiles: {
+                pptFileName: pptFile?.originalname || null,
+                excelFileName: excelFile?.originalname || null,
+                imageFileNames: imageFiles.map((file) => file.originalname),
+            },
             routeBaseUrl: req.baseUrl || "/api/ask-ai",
             status: "queued",
             progress: 0,
@@ -2452,10 +3388,13 @@ router.post(
         importJobs.set(importId, job);
         await writeImportJson(importId, "request.json", {
             importId,
+            mainVendorImportId,
+            MainVendorImportID: mainVendorImportId,
             question: question.trim(),
             pptFileName: pptFile?.originalname || null,
             excelFileName: excelFile?.originalname || null,
             imageFileNames: imageFiles.map((file) => file.originalname),
+            metadata: ownership,
             createdAt: now,
         });
         await writeImportJson(importId, "status.json", getImportStatus(job));
@@ -2480,6 +3419,149 @@ router.post(
         });
     }
 );
+
+router.get("/imports", async (req, res) => {
+    try {
+        const requestedCompanyId = safeMetadataText(req.query?.companyId).trim();
+        const requestedUserId = safeMetadataText(req.query?.userId).trim();
+        if (!requestedCompanyId || !requestedUserId) {
+            return res.json({
+                success: true,
+                imports: [],
+                filterRequired: true,
+                message: "Company ID and user ID are required to list imports.",
+            });
+        }
+        if (!fs.existsSync(IMPORTS_DIR)) {
+            return res.json({ success: true, imports: [] });
+        }
+
+        const entries = await fs.promises.readdir(IMPORTS_DIR, { withFileTypes: true });
+        const imports = [];
+        for (const entry of entries) {
+            if (!entry.isDirectory() || !isValidImportId(entry.name)) continue;
+            const directory = path.join(IMPORTS_DIR, entry.name);
+            try {
+                const status = JSON.parse(await fs.promises.readFile(path.join(directory, "status.json"), "utf8"));
+                if (status.status !== "completed") continue;
+                let request = {};
+                let result = {};
+                try {
+                    request = JSON.parse(await fs.promises.readFile(path.join(directory, "request.json"), "utf8"));
+                } catch {
+                    request = {};
+                }
+                try {
+                    result = JSON.parse(await fs.promises.readFile(path.join(directory, "result.json"), "utf8"));
+                } catch {
+                    result = {};
+                }
+                const audit = result.audit || {};
+                const requestMetadata = request.metadata || {};
+                const companyId = safeMetadataText(status.companyId || audit.companyId || requestMetadata.companyId).trim();
+                const userId = safeMetadataText(status.userId || audit.userId || requestMetadata.userId).trim();
+                if (companyId !== requestedCompanyId || userId !== requestedUserId) continue;
+                imports.push({
+                    importId: entry.name,
+                    mainVendorImportId: status.mainVendorImportId || audit.mainVendorImportId || request.mainVendorImportId || requestMetadata.mainVendorImportId || null,
+                    createdAt: status.createdAt || request.createdAt || null,
+                    updatedAt: status.updatedAt || null,
+                    companyId,
+                    userId,
+                    userName: status.userName || audit.userName || requestMetadata.userName || null,
+                    vendorId: status.vendorId || audit.vendorId || requestMetadata.vendorId || null,
+                    vendorName: status.vendorName || audit.vendorName || requestMetadata.vendorName || null,
+                    totalRecords: Array.isArray(result.media)
+                        ? result.media.length
+                        : (Array.isArray(result.records) ? result.records.length : 0),
+                    inputFiles: audit.inputFiles || {
+                        pptFileName: request.pptFileName || null,
+                        excelFileName: request.excelFileName || null,
+                    },
+                });
+            } catch {
+                // Ignore incomplete or malformed historical folders.
+            }
+        }
+
+        imports.sort((first, second) => String(second.updatedAt || second.createdAt || "")
+            .localeCompare(String(first.updatedAt || first.createdAt || "")));
+        return res.json({ success: true, imports });
+    } catch (error) {
+        return res.status(500).json({ success: false, message: "Unable to list completed imports." });
+    }
+});
+
+router.get("/main-vendor-imports/:mainVendorImportId/result", async (req, res) => {
+    const mainVendorImportId = safeMetadataText(req.params.mainVendorImportId).trim();
+    if (!isValidMainVendorImportId(mainVendorImportId)) {
+        return res.status(400).json({
+            success: false,
+            message: "Invalid MainVendorImportID.",
+        });
+    }
+
+    try {
+        const importIds = findImportIdsByMainVendorImportId(
+            mainVendorImportId,
+            normalizeOwnership(req.query)
+        );
+        if (!importIds.length) {
+            return res.status(404).json({
+                success: false,
+                mainVendorImportId,
+                MainVendorImportID: mainVendorImportId,
+                message: "No imports were found for this MainVendorImportID.",
+            });
+        }
+
+        const pending = [];
+        const media = [];
+        for (const importId of importIds) {
+            const storedImport = await readStoredImport(importId);
+            if (!storedImport || storedImport.status !== "completed" || !storedImport.result) {
+                pending.push({ importId, status: storedImport?.status || "not_found" });
+                continue;
+            }
+            const childRecords = Array.isArray(storedImport.result.media)
+                ? storedImport.result.media
+                : (Array.isArray(storedImport.result.records) ? storedImport.result.records : []);
+            media.push(...childRecords.map((record) => ({
+                ...record,
+                sourceImportId: record.sourceImportId || importId,
+                mainVendorImportId,
+            })));
+        }
+
+        if (pending.length) {
+            return res.status(409).json({
+                success: false,
+                mainVendorImportId,
+                MainVendorImportID: mainVendorImportId,
+                status: "processing",
+                importIds,
+                pending,
+                message: "One or more vendor imports are not completed yet.",
+            });
+        }
+
+        return res.json({
+            success: true,
+            mainVendorImportId,
+            MainVendorImportID: mainVendorImportId,
+            importIds,
+            totalImports: importIds.length,
+            totalRecords: media.length,
+            media,
+            records: media,
+        });
+    } catch (error) {
+        return res.status(500).json({
+            success: false,
+            message: error.message || "Unable to combine vendor imports.",
+        });
+    }
+});
 
 router.get("/:importId/status", async (req, res) => {
     const { importId } = req.params;
@@ -2681,9 +3763,7 @@ router.get("/:importId/files/:folder/:fileName", async (req, res) => {
     const directory = path.join(importDirectory, folder);
     try {
         const availableFiles = await fs.promises.readdir(directory);
-        const storedName = availableFiles.find(
-            (name) => name === requestedName || name.endsWith(`_${requestedName}`)
-        );
+        const storedName = findStoredFileName(availableFiles, requestedName);
         if (!storedName) {
             return res.status(404).json({ success: false, message: "File not found." });
         }

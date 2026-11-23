@@ -4,5 +4,10 @@ npm-debug.log*
 dist/
 build/
 coverage/
-imports/*
+
+# Generated runtime artifacts; keep these out of source control.
+/imports/*
+/output/
+/proof_of_Work/
+/TemplatedbasedPPT generate/
 

@@ -11,6 +11,10 @@ import sharp from "sharp";
 import importAiRouter from "./routes/importAi.js";
 import checkBalanceRouter from "./routes/checkBalance.js";
 import askAiRouter from "./routes/askAi.js";
+import templatePptRouter from "./routes/templatePpt.js";
+import powPptRouter from "./routes/powPpt.js";
+import smartSearchRouter from "./routes/smartSearch.js";
+import placeSearchRouter from "./routes/placeSearch.js";
 
 import {
     Automizer,
@@ -28,14 +32,21 @@ if (fs.existsSync(envFilePath)) {
 
 const app = express();
 const PORT = 5000;
-// const APP_BASE_URL = `https://pptooh.inventive.in`;
-const APP_BASE_URL = `http://localhost:${PORT}`;
+const APP_BASE_URL = `https://pptooh.inventive.in`;
+// const APP_BASE_URL = `http://localhost:${PORT}`;
 
 app.use(cors());
 app.use(express.json({ limit: "50mb" }));
 app.use("/api/import-AI", importAiRouter);
 app.use("/api/check-balance", checkBalanceRouter);
 app.use("/api/ask-ai", askAiRouter);
+app.use("/api/template-ppt", templatePptRouter);
+app.use("/api/pow-ppt", powPptRouter);
+app.use("/api/smartsearch", smartSearchRouter);
+app.use("/api/place-search", placeSearchRouter);
+// Additive template-onboarding/generation endpoints. The existing AI import
+// and manual PPT routes remain unchanged.
+app.use("/api/ai-import", templatePptRouter);
 app.use("/api/ai-import", askAiRouter);
 
 const TEMPLATE_DIR = path.join(__dirname, "templates");
@@ -1115,6 +1126,19 @@ app.use((error, req, res, next) => {
     });
 });
 
-app.listen(PORT, () => {
+const server = app.listen(PORT);
+
+server.on("listening", () => {
     console.log(`PPT API running: http://localhost:${PORT}`);
+});
+
+server.on("error", (error) => {
+    if (error.code === "EADDRINUSE") {
+        console.error(`Cannot start PPT API: port ${PORT} is already in use.`);
+        console.error("Stop the existing Node process or change PORT in server.js.");
+    } else {
+        console.error("Cannot start PPT API:", formatErrorForLog(error));
+    }
+
+    process.exitCode = 1;
 });
