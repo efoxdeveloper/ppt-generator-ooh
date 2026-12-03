@@ -133,6 +133,7 @@ Rules:
     Never reorder values based on visual appearance, likely billboard orientation, or an assumption about which number is the quantity. Do not treat x2 as image count.
     If one slide contains multiple parenthesized dimension groups such as "(8x4x2) (30x5x1) (75x57x2)", create one media record per group in the same order.
     Capture one shared unit-of-measure field named uom for the length and width dimensions. Use "ft" for ft/foot/feet, "inch" for in/inch/inches or quote marks, and null when no unit is provided. Do not create separate lengthUnit and widthUnit fields.
+    When PPT dimensions are unlabeled and Excel provides explicit Length and Width columns, use Excel's labeled fields as the canonical output order. Do not report a conflict solely because the unlabeled PPT pair is written as Width x Length; the backend will preserve the source evidence and normalize the merged record to Excel's Length/Width order.
 4. Facing terms may appear as Facing, Fc, Fcg, or Fac. Keep the facing/location meaning inside siteName or address as supported by the source.
 5. Lit values may include Frontlit, Backlit, Nonlit, FL, BL, NL, and LED, but only when the value is explicitly used as a lighting value. Eastlite is not a lit value in this application.
    Lighting is field-aware: when Excel is present, a non-empty Excel column named Type, Lit, Lighting, or Light is authoritative for lit.
@@ -1782,6 +1783,7 @@ function getPptSlideForMedia(media, slides) {
 function extractPptExplicitValues(slideText) {
     const text = String(slideText || "");
     const values = {};
+    const hasDimensionLabels = /\b(?:length|len|width|wid)\s*[:=]/i.test(text);
     const lightingPattern = "Frontlit|Backlit|Nonlit|FL|BL|LED|NL";
     const labelledLighting = text.match(
         new RegExp(`(?:lit|lighting|type)\\s*[:=-]\\s*(${lightingPattern})\\b`, "i")
@@ -1807,6 +1809,7 @@ function extractPptExplicitValues(slideText) {
         values.width = Number(dimensionMatch[2]);
         values.uom = detectDimensionUom(text);
         values.quantity = dimensionMatch[3] ? Number(dimensionMatch[3]) : 1;
+        values.dimensionOrder = hasDimensionLabels ? "labelled" : "unlabelled";
     }
 
     return values;
@@ -1887,6 +1890,63 @@ function valuesDiffer(firstValue, secondValue, field = null) {
     }
 
     return normalizeComparableText(first) !== normalizeComparableText(second);
+}
+
+function hasComparableDimensionValue(value) {
+    return toComparableNumber(value) !== null;
+}
+
+function hasExplicitExcelDimensionPair(row) {
+    const explicitLength = row?.length ?? getExcelValueByHeaderMeaning(row, ["Length", "L"]);
+    const explicitWidth = row?.width ?? getExcelValueByHeaderMeaning(row, ["Width", "W", "Breadth"]);
+    return hasComparableDimensionValue(explicitLength) && hasComparableDimensionValue(explicitWidth);
+}
+
+function comparePptAndExcelDimensions(pptValues = {}, excelRow = {}) {
+    const excelDimensions = getExcelDimensionValues(excelRow);
+    const pptLength = toComparableNumber(pptValues.length);
+    const pptWidth = toComparableNumber(pptValues.width);
+    const excelLength = toComparableNumber(excelDimensions.length);
+    const excelWidth = toComparableNumber(excelDimensions.width);
+    const hasComparablePair = [pptLength, pptWidth, excelLength, excelWidth]
+        .every((value) => value !== null);
+
+    if (!hasComparablePair) {
+        return {
+            hasComparablePair: false,
+            directMatch: false,
+            swappedMatch: false,
+            equivalent: false,
+            pptLength,
+            pptWidth,
+            excelLength,
+            excelWidth,
+            excelUom: excelDimensions.uom || null,
+        };
+    }
+
+    const directMatch = pptLength === excelLength && pptWidth === excelWidth;
+    const swappedMatch = pptLength === excelWidth && pptWidth === excelLength;
+    const allowUnlabeledSwap =
+        hasExplicitExcelDimensionPair(excelRow) &&
+        pptValues.dimensionOrder !== "labelled";
+
+    return {
+        hasComparablePair: true,
+        directMatch,
+        swappedMatch,
+        equivalent: directMatch || (allowUnlabeledSwap && swappedMatch),
+        pptLength,
+        pptWidth,
+        excelLength,
+        excelWidth,
+        excelUom: excelDimensions.uom || null,
+        orientation: directMatch
+            ? "length-width"
+            : allowUnlabeledSwap && swappedMatch
+                ? "width-length-normalized"
+                : "different",
+    };
 }
 
 function pickMediaSourceValues(media) {
@@ -1981,8 +2041,45 @@ function enrichSourceConflicts(inventory, excelData, slides) {
         }
 
         const explicitPptValues = extractPptExplicitValues(slide?.slideText);
+        const dimensionComparison = comparePptAndExcelDimensions(
+            explicitPptValues,
+            match.row
+        );
+        if (dimensionComparison.equivalent) {
+            // Excel's explicit Length/Width headers define the canonical
+            // field order for a merged record. This also corrects the common
+            // vendor format where an unlabeled PPT pair is Width x Length.
+            media.length = dimensionComparison.excelLength;
+            media.width = dimensionComparison.excelWidth;
+            if (!media.uom && dimensionComparison.excelUom) {
+                media.uom = dimensionComparison.excelUom;
+            }
+            media.sourceData.dimensionComparison = {
+                status: "Equivalent",
+                orientation: dimensionComparison.orientation,
+                pptLength: dimensionComparison.pptLength,
+                pptWidth: dimensionComparison.pptWidth,
+                excelLength: dimensionComparison.excelLength,
+                excelWidth: dimensionComparison.excelWidth,
+            };
+        } else if (dimensionComparison.hasComparablePair) {
+            media.sourceData.dimensionComparison = {
+                status: "Different",
+                orientation: dimensionComparison.orientation,
+                pptLength: dimensionComparison.pptLength,
+                pptWidth: dimensionComparison.pptWidth,
+                excelLength: dimensionComparison.excelLength,
+                excelWidth: dimensionComparison.excelWidth,
+            };
+        }
         const detectedConflicts = [];
         for (const field of ["lit", "length", "width", "uom", "quantity"]) {
+            if (
+                (field === "length" || field === "width") &&
+                dimensionComparison.equivalent
+            ) {
+                continue;
+            }
             const pptValue = explicitPptValues[field];
             const excelValue = getExcelFieldValue(match.row, field);
             if (valuesDiffer(pptValue, excelValue, field)) {
@@ -2005,6 +2102,13 @@ function enrichSourceConflicts(inventory, excelData, slides) {
         for (const conflict of [...modelConflicts, ...detectedConflicts]) {
             const field = String(conflict?.field || "").trim();
             if (!field || (field === "lit" && !explicitPptValues.lit)) continue;
+
+            if (
+                (field === "length" || field === "width") &&
+                dimensionComparison.equivalent
+            ) {
+                continue;
+            }
 
             // The model can be conservative when comparing vendor data. For
             // fields with explicit PPT and Excel evidence, the backend's
@@ -3888,3 +3992,9 @@ router.get("/:importId/events", async (req, res) => {
 });
 
 export default router;
+
+export {
+    comparePptAndExcelDimensions,
+    enrichSourceConflicts,
+    extractPptExplicitValues,
+};
