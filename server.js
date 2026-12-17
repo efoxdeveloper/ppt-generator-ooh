@@ -15,6 +15,7 @@ import templatePptRouter from "./routes/templatePpt.js";
 import powPptRouter from "./routes/powPpt.js";
 import smartSearchRouter from "./routes/smartSearch.js";
 import placeSearchRouter from "./routes/placeSearch.js";
+import { createRequestTempDirectory, initializeTempDirectory, publishUniqueFile } from "./services/tempDirectory.js";
 
 import {
     Automizer,
@@ -29,6 +30,7 @@ const envFilePath = path.join(__dirname, ".env");
 if (fs.existsSync(envFilePath)) {
     loadEnvFile(envFilePath);
 }
+initializeTempDirectory();
 
 const app = express();
 const PORT = 5000;
@@ -36,7 +38,7 @@ const APP_BASE_URL = `https://pptooh.inventive.in`;
 // const APP_BASE_URL = `http://localhost:${PORT}`;
 
 app.use(cors());
-app.use(express.json({ limit: "50mb" }));
+app.use(express.json({ limit: "150mb" }));
 app.use("/api/import-AI", importAiRouter);
 app.use("/api/check-balance", checkBalanceRouter);
 app.use("/api/ask-ai", askAiRouter);
@@ -50,7 +52,6 @@ app.use("/api/ai-import", templatePptRouter);
 app.use("/api/ai-import", askAiRouter);
 
 const TEMPLATE_DIR = path.join(__dirname, "templates");
-const MEDIA_DIR = path.join(__dirname, "media");
 const OUTPUT_DIR = path.join(__dirname, "output");
 
 const TEMPLATE_FILE = "proposal-template.pptx";
@@ -61,6 +62,7 @@ const IMAGE_MAX_WIDTH = 1920;
 const IMAGE_MAX_HEIGHT = 1080;
 const IMAGE_JPEG_QUALITY = 88;
 const jobs = new Map();
+let lastJobId = 0;
 
 process.on("uncaughtException", (error) => {
     console.error("[PPT][FATAL] Uncaught exception:", formatErrorForLog(error));
@@ -467,7 +469,8 @@ async function compressPptxIfNeeded(pptxPath) {
 }
 
 function createJob() {
-    const jobId = Date.now().toString();
+    lastJobId = Math.max(Date.now(), lastJobId + 1);
+    const jobId = lastJobId.toString();
     jobs.set(jobId, {
         jobId,
         status: "processing",
@@ -614,15 +617,16 @@ async function createBlankRootFromTemplate(templatePath, rootPath) {
 async function processGenerateProposalJob(jobId, payload) {
     console.log(`[PPT] Job started: ${jobId}`);
 
-    const jobMediaDir = path.join(MEDIA_DIR, jobId);
-    const jobTemplateDir = path.join(TEMPLATE_DIR, jobId);
+    let workspace;
 
     try {
         setJobProgress(jobId, 2, "initializing", {
             currentOperation: "initializing",
         });
         ensureDir(TEMPLATE_DIR);
-        ensureDir(MEDIA_DIR);
+        workspace = createRequestTempDirectory("ooh-proposal-ppt-");
+        const jobMediaDir = path.join(workspace.directory, "media");
+        const jobTemplateDir = path.join(workspace.directory, "templates");
         ensureDir(jobMediaDir);
         ensureDir(jobTemplateDir);
         ensureDir(OUTPUT_DIR);
@@ -672,7 +676,7 @@ async function processGenerateProposalJob(jobId, payload) {
             "General"
         );
         const stateOutputDir = path.join(OUTPUT_DIR, stateName);
-        const outputFileName = `Proposal_${formatFileTimestamp()}.pptx`;
+        const preferredFileName = `Proposal_${formatFileTimestamp()}.pptx`;
 
         ensureDir(stateOutputDir);
 
@@ -684,7 +688,7 @@ async function processGenerateProposalJob(jobId, payload) {
             console.log(`[PPT] Downloading template from URL: ${templateUrl}`);
             const sourceName =
                 path.basename(templatePathFromApi) ||
-                templateFileNameFromApi ||
+                path.basename(templateFileNameFromApi) ||
                 `template_${jobId}.pptx`;
             selectedTemplateFile = `${jobId}_${sourceName}`;
             selectedTemplatePath = path.join(jobTemplateDir, selectedTemplateFile);
@@ -738,9 +742,9 @@ async function processGenerateProposalJob(jobId, payload) {
         const selectedTemplateBuffer = fs.readFileSync(selectedTemplatePath);
 
         const automizer = new Automizer({
-            templateDir: TEMPLATE_DIR,
+            templateDir: jobTemplateDir,
             mediaDir: jobMediaDir,
-            outputDir: stateOutputDir,
+            outputDir: workspace.directory,
             removeExistingSlides: true,
             useCreationIds: false,
         });
@@ -870,19 +874,20 @@ async function processGenerateProposalJob(jobId, payload) {
             currentOperation: "writing-ppt",
         });
 
-        await pres.write(outputFileName);
-        console.log(`[PPT] File written: ${outputFileName}`);
+        await pres.write(preferredFileName);
+        console.log(`[PPT] File written: ${preferredFileName}`);
         throwIfJobCancelled(jobId);
-        const outputFilePath = path.join(stateOutputDir, outputFileName);
+        const stagedFilePath = path.join(workspace.directory, preferredFileName);
         setJobProgress(jobId, 94, "normalizing", {
             currentOperation: "normalizing",
         });
-        await normalizePptxForMsOffice(outputFilePath);
+        await normalizePptxForMsOffice(stagedFilePath);
         setJobProgress(jobId, 97, "compressing", {
             currentOperation: "compressing",
         });
-        await compressPptxIfNeeded(outputFilePath);
-        console.log(`[PPT] Job completed: ${outputFilePath}`);
+        await compressPptxIfNeeded(stagedFilePath);
+        const outputFileName = await publishUniqueFile(stagedFilePath, stateOutputDir, preferredFileName);
+        console.log(`[PPT] Job completed: ${path.join(stateOutputDir, outputFileName)}`);
 
         updateJob(jobId, {
             success: true,
@@ -923,13 +928,7 @@ async function processGenerateProposalJob(jobId, payload) {
         }
     } finally {
         cleanupOldJobs();
-        try {
-            fs.rmSync(jobMediaDir, { recursive: true, force: true });
-            fs.rmSync(jobTemplateDir, { recursive: true, force: true });
-            console.log(`[PPT] Temp cleanup done for job: ${jobId}`);
-        } catch (cleanupError) {
-            console.log(`[PPT] Temp cleanup warning for job ${jobId}:`, formatErrorForLog(cleanupError));
-        }
+        await workspace?.cleanup();
     }
 }
 

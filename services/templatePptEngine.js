@@ -1,13 +1,13 @@
 import axios from "axios";
 import { createHash } from "crypto";
 import fs from "fs";
-import os from "os";
 import path from "path";
 import { fileURLToPath } from "url";
 import JSZip from "jszip";
 import PptxGenJS from "pptxgenjs";
 import sharp from "sharp";
 import * as XLSX from "xlsx";
+import { createRequestTempDirectory } from "./tempDirectory.js";
 import {
     Automizer,
     modify,
@@ -2054,7 +2054,17 @@ export async function getTemplatePreviewPath(templateId) {
     const templateStat = fs.statSync(registered.templatePath);
     const previewStat = fs.existsSync(previewPath) ? fs.statSync(previewPath) : null;
     if (!previewStat || previewStat.mtimeMs < templateStat.mtimeMs) {
-        await createTemplatePreview(registered.templatePath, previewPath);
+        const workspace = createRequestTempDirectory("ooh-template-preview-");
+        try {
+            const stagedPreview = path.join(workspace.directory, "preview.png");
+            await createTemplatePreview(registered.templatePath, stagedPreview);
+            await fs.promises.rename(stagedPreview, previewPath);
+        } catch (error) {
+            console.error(`[TEMPLATE-PPT] Preview generation failed for ${templateId}`, error);
+            throw error;
+        } finally {
+            await workspace.cleanup();
+        }
     }
     return previewPath;
 }
@@ -3426,21 +3436,21 @@ export async function generateFromTemplate({
     // sample value was cleared. Materialize the configured placeholders first
     // so the slide writer has a real text run to replace during generation.
     const generationTemplateBuffer = await materializeTemplate(markerCleanTemplateBuffer, config);
-    const tempDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "ooh-template-ppt-"));
-    const mediaDirectory = path.join(tempDirectory, "media");
     const jobDirectory = getTemplatePptJobDirectory(genId);
     if (!jobDirectory) throw new Error("GENERATION_ID_INVALID: invalid GENID.");
     const outputDirectory = path.join(jobDirectory, "output");
-    ensureDirectory(mediaDirectory);
-    ensureDirectory(outputDirectory);
-    // Keep the job artifact aligned with the repaired role mapping so support
-    // and UI diagnostics show the configuration actually used for generation.
-    fs.writeFileSync(path.join(outputDirectory, "config.json"), JSON.stringify(config, null, 2), "utf8");
     const imageCache = new Map();
     const mediaNames = [];
     const warnings = [...getGroupingDataWarnings(records, config)];
+    const workspace = createRequestTempDirectory("ooh-template-ppt-");
 
     try {
+        const tempDirectory = workspace.directory;
+        const mediaDirectory = path.join(tempDirectory, "media");
+        ensureDirectory(mediaDirectory);
+        ensureDirectory(outputDirectory);
+        // Keep the job artifact aligned with the repaired role mapping used for generation.
+        fs.writeFileSync(path.join(outputDirectory, "config.json"), JSON.stringify(config, null, 2), "utf8");
         reportGenerationProgress(onProgress, 80, "We are preparing your presentation data.", {
             currentStep: "Preparing your data",
             processedMedia: 0,
@@ -3506,7 +3516,7 @@ export async function generateFromTemplate({
         const automizer = new Automizer({
             templateDir: tempDirectory,
             mediaDir: mediaDirectory,
-            outputDir: outputDirectory,
+            outputDir: tempDirectory,
             removeExistingSlides: true,
             useCreationIds: false,
         });
@@ -3605,17 +3615,18 @@ export async function generateFromTemplate({
         });
         const fileName = `${safeText(importId)}_${safeText(templateId)}.pptx`;
         await presentation.write(fileName);
+        const stagedOutputPath = path.join(tempDirectory, fileName);
         const outputPath = path.join(outputDirectory, fileName);
         reportGenerationProgress(onProgress, 99, "We are finishing your presentation.", {
             currentStep: "Finishing your presentation",
             processedMedia: records.length,
             totalMedia: records.length,
         });
-        await enforceRecordTextAboveImage(outputPath, config);
-        await restoreTemplateDesignParts(outputPath, generationTemplateBuffer);
-        await removeBlankRootSlide(outputPath);
-        await applyGeneratedTextBindings(outputPath, slidePlan, dimensionFormat);
-        await removeOrphanedImageRelationships(outputPath);
+        await enforceRecordTextAboveImage(stagedOutputPath, config);
+        await restoreTemplateDesignParts(stagedOutputPath, generationTemplateBuffer);
+        await removeBlankRootSlide(stagedOutputPath);
+        await applyGeneratedTextBindings(stagedOutputPath, slidePlan, dimensionFormat);
+        await removeOrphanedImageRelationships(stagedOutputPath);
         fs.writeFileSync(
             path.join(outputDirectory, "mediaorder.json"),
             JSON.stringify(buildMediaOrderArtifact(slidePlan, {
@@ -3625,6 +3636,7 @@ export async function generateFromTemplate({
             }), null, 2),
             "utf8"
         );
+        await fs.promises.rename(stagedOutputPath, outputPath);
         return {
             success: true,
             importId,
@@ -3640,7 +3652,7 @@ export async function generateFromTemplate({
     } catch (error) {
         throw new Error(`PPT_GENERATION_FAILED: ${error.message}`);
     } finally {
-        fs.rmSync(tempDirectory, { recursive: true, force: true });
+        await workspace.cleanup();
     }
 }
 

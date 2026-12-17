@@ -1,11 +1,11 @@
 import axios from "axios";
 import fs from "fs";
 import JSZip from "jszip";
-import os from "os";
 import path from "path";
 import PptxGenJS from "pptxgenjs";
 import sharp from "sharp";
 import { fileURLToPath } from "url";
+import { createRequestTempDirectory, publishUniqueFile } from "./tempDirectory.js";
 import {
     Automizer,
     modify,
@@ -647,14 +647,7 @@ async function removePowBlankRootSlide(filePath) {
     fs.writeFileSync(filePath, await zip.generateAsync({ type: "nodebuffer" }));
 }
 
-export async function generatePowPpt(input) {
-    const data = normalizePayload(input);
-    if (!fs.existsSync(POW_TEMPLATE_PATH)) {
-        throw new Error("POW_TEMPLATE_NOT_FOUND: proof_of_Work/powppttemplate.pptx is missing.");
-    }
-    fs.mkdirSync(OUTPUT_DIR, { recursive: true });
-
-    const warnings = [];
+async function preparePowMedia(data, warnings) {
     let logo = null;
     if (data.logoUrl) {
         try {
@@ -714,13 +707,26 @@ export async function generatePowPpt(input) {
         preparedSites.push({ ...site, preparedImages });
     }
 
-    const fileName = `POW_${slugify(data.campaignName)}_${Date.now()}.pptx`;
-    const filePath = path.join(OUTPUT_DIR, fileName);
-    const tempDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "ooh-pow-ppt-"));
-    const mediaDirectory = path.join(tempDirectory, "media");
-    fs.mkdirSync(mediaDirectory, { recursive: true });
+    return { logo, preparedSites, totalRequestedImages, totalImages };
+}
 
+export async function generatePowPpt(input) {
+    const data = normalizePayload(input);
+    if (!fs.existsSync(POW_TEMPLATE_PATH)) {
+        throw new Error("POW_TEMPLATE_NOT_FOUND: proof_of_Work/powppttemplate.pptx is missing.");
+    }
+
+    const workspace = createRequestTempDirectory("ooh-pow-ppt-");
     try {
+        const tempDirectory = workspace.directory;
+        const mediaDirectory = path.join(tempDirectory, "media");
+        fs.mkdirSync(mediaDirectory, { recursive: true });
+        fs.mkdirSync(OUTPUT_DIR, { recursive: true });
+
+        const warnings = [];
+        const { logo, preparedSites, totalRequestedImages, totalImages } = await preparePowMedia(data, warnings);
+        const preferredFileName = `POW_${slugify(data.campaignName)}_${Date.now()}.pptx`;
+        const stagedFilePath = path.join(tempDirectory, preferredFileName);
         const mediaNames = [];
         let logoName = null;
         if (logo) {
@@ -743,7 +749,7 @@ export async function generatePowPpt(input) {
         const automizer = new Automizer({
             templateDir: tempDirectory,
             mediaDir: mediaDirectory,
-            outputDir: OUTPUT_DIR,
+            outputDir: tempDirectory,
             removeExistingSlides: true,
             useCreationIds: false,
         });
@@ -783,21 +789,25 @@ export async function generatePowPpt(input) {
         }
 
         presentation.addSlide("pow-template", 18);
-        await presentation.write(fileName);
-        await updatePowCoverText(filePath, data.campaignName, dateLine);
-        await removePowBlankRootSlide(filePath);
-    } finally {
-        fs.rmSync(tempDirectory, { recursive: true, force: true });
-    }
+        await presentation.write(preferredFileName);
+        await updatePowCoverText(stagedFilePath, data.campaignName, dateLine);
+        await removePowBlankRootSlide(stagedFilePath);
+        const fileName = await publishUniqueFile(stagedFilePath, OUTPUT_DIR, preferredFileName);
 
-    return {
-        fileName,
-        filePath,
-        totalSlides: 2 + preparedSites.length + totalImages,
-        sitesProcessed: preparedSites.length,
-        imagesRequested: totalRequestedImages,
-        imagesProcessed: totalImages,
-        warnings,
-    };
+        return {
+            fileName,
+            filePath: path.join(OUTPUT_DIR, fileName),
+            totalSlides: 2 + preparedSites.length + totalImages,
+            sitesProcessed: preparedSites.length,
+            imagesRequested: totalRequestedImages,
+            imagesProcessed: totalImages,
+            warnings,
+        };
+    } catch (error) {
+        console.error("[POW-PPT] Generation failed", error);
+        throw error;
+    } finally {
+        await workspace.cleanup();
+    }
 }
 

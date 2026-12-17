@@ -8,6 +8,7 @@ coverage/
 # Generated runtime artifacts; keep these out of source control.
 /imports/*
 /output/
+/temp/
 /proof_of_Work/
 /TemplatedbasedPPT generate/
 
